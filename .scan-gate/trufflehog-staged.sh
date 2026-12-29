@@ -11,9 +11,8 @@ if ! command -v trufflehog >/dev/null 2>&1; then
   exit 127
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=trufflehog-excludes.sh
-. "$SCRIPT_DIR/trufflehog-excludes.sh"
+. "${BASH_SOURCE[0]%trufflehog-staged.sh}trufflehog-excludes.sh"
 
 filtered=()
 while IFS= read -r -d '' f; do

@@ -8,8 +8,9 @@
 
 set -euo pipefail
 
+# The json_* helpers answer in REPLY: $(...) would start a process for every field.
 json_unescape() {
-  local s="$1" out="" hex
+  local s="$1" out="" hex decoded
   while [ -n "$s" ]; do
     case "$s" in
       \\n*) out+=$'\n'; s="${s:2}" ;;
@@ -17,19 +18,21 @@ json_unescape() {
       \\t*) out+=$'\t'; s="${s:2}" ;;
       \\u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*)
         hex="${s:2:4}"
-        out+=$(printf '%b' "\\u${hex}")
+        printf -v decoded '%b' "\\u${hex}"
+        out+="$decoded"
         s="${s:6}"
         ;;
       \\*) out+="${s:1:1}"; s="${s:2}" ;;
       *) out+="${s:0:1}"; s="${s:1}" ;;
     esac
   done
-  printf '%s' "$out"
+  REPLY="$out"
 }
 
 json_string_field() {
   local json="$1" key="$2" re
   re="[,{]\"${key}\":\"((\\\\.|[^\"\\\\])*)\""
+  REPLY=""
   if [[ "$json" =~ $re ]]; then
     json_unescape "${BASH_REMATCH[1]}"
     return 0
@@ -40,8 +43,9 @@ json_string_field() {
 json_number_field() {
   local json="$1" key="$2" re
   re="[,{]\"${key}\":([0-9]+)"
+  REPLY=""
   if [[ "$json" =~ $re ]]; then
-    printf '%s' "${BASH_REMATCH[1]}"
+    REPLY="${BASH_REMATCH[1]}"
     return 0
   fi
   return 1
@@ -62,6 +66,9 @@ fi
 
 kept=0
 ignored=0
+outside=0
+# "only-commit <sha>" lines, sent ahead of the findings by a push scan.
+only_commits=""
 emit_json=0
 if [ "${TRUFFLEHOG_FILTER_JSON:-}" = "1" ]; then
   emit_json=1
@@ -69,6 +76,7 @@ fi
 
 while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in
+    "only-commit "*) only_commits+=" ${line#only-commit } "; continue ;;
     \{*) ;;
     *) continue ;;
   esac
@@ -79,13 +87,24 @@ while IFS= read -r line || [ -n "$line" ]; do
   redacted=""
   path=""
   lineno=""
-  detector="$(json_string_field "$line" DetectorName || true)"
-  raw="$(json_string_field "$line" Raw || true)"
-  raw_v2="$(json_string_field "$line" RawV2 || true)"
+  json_string_field "$line" DetectorName || true
+  detector="$REPLY"
+  json_string_field "$line" Raw || true
+  raw="$REPLY"
+  json_string_field "$line" RawV2 || true
+  raw_v2="$REPLY"
   if [ -z "$detector" ] && [ -z "$raw" ] && [ -z "$raw_v2" ]; then
     kept=$((kept + 1))
     echo "TruffleHog: unparsed finding, blocking" >&2
     continue
+  fi
+
+  # A finding without a commit is never dropped here.
+  if [ -n "$only_commits" ] && json_string_field "$line" commit; then
+    case "$only_commits" in
+      *" $REPLY "*) ;;
+      *) outside=$((outside + 1)); continue ;;
+    esac
   fi
 
   blob="${raw}"$'\n'"${raw_v2}"
@@ -106,9 +125,12 @@ while IFS= read -r line || [ -n "$line" ]; do
   if [ "$emit_json" -eq 1 ]; then
     printf '%s\n' "$line"
   fi
-  redacted="$(json_string_field "$line" Redacted || true)"
-  path="$(json_string_field "$line" file || true)"
-  lineno="$(json_number_field "$line" line || true)"
+  json_string_field "$line" Redacted || true
+  redacted="$REPLY"
+  json_string_field "$line" file || true
+  path="$REPLY"
+  json_number_field "$line" line || true
+  lineno="$REPLY"
   echo "Detector: ${detector:-?}" >&2
   echo "File: ${path:-?}" >&2
   echo "Line: ${lineno:-?}" >&2
@@ -120,6 +142,10 @@ done
 
 if [ "$ignored" -gt 0 ]; then
   echo "TruffleHog: ignored ${ignored} finding(s) matching .trufflehog-exclude-words" >&2
+fi
+
+if [ "$outside" -gt 0 ]; then
+  echo "TruffleHog: ${outside} finding(s) outside the new commits of this push (already on origin, or only staged); not blocking" >&2
 fi
 
 if [ "$kept" -gt 0 ]; then

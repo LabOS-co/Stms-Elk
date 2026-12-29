@@ -69,6 +69,30 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
+# After "pre-commit install", which moves a foreign pre-push hook over pre-push.legacy.
+# A foreign one (for example Git LFS) is moved aside, and the gate's file runs it first.
+$hooks = (& git rev-parse --git-path hooks).Trim()
+$legacy = Join-Path $hooks "pre-push.legacy"
+$chained = Join-Path $hooks "pre-push.labos-chained"
+$foreign = (Test-Path -LiteralPath $legacy) -and -not (Select-String -LiteralPath $legacy -SimpleMatch 'labos-scan-gate:pre-push-legacy' -Quiet)
+if ($foreign -and (Test-Path -LiteralPath $chained) -and ((Get-Content -Raw -LiteralPath $legacy) -cne (Get-Content -Raw -LiteralPath $chained))) {
+    Write-Host "WARNING: $legacy and $chained hold two different hooks, so both are left as they are." -ForegroundColor Yellow
+    Write-Host "Until one is removed, $chained does not run and, on Windows, every push can be refused." -ForegroundColor Yellow
+    Write-Host "If the newer hook ($legacy) is the one you need, run from the repository root:" -ForegroundColor Yellow
+    Write-Host "  Remove-Item `"$chained`"; .\.scan-gate\install-hooks.ps1" -ForegroundColor Yellow
+} else {
+    # Ours is written beside first: if that fails, the old hook is still where it runs.
+    Copy-Item -LiteralPath (Join-Path $scriptDir "pre-push-legacy.sh") -Destination "$legacy.new" -Force
+    if ($IsLinux -or $IsMacOS) {
+        chmod +x "$legacy.new"
+    }
+    if ($foreign) {
+        Move-Item -LiteralPath $legacy -Destination $chained -Force
+        Write-Host "The pre-push hook this clone already had is now $chained; it still runs on every push."
+    }
+    Move-Item -LiteralPath "$legacy.new" -Destination $legacy -Force
+}
+
 pre-commit install-hooks
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE

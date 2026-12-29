@@ -8,6 +8,7 @@ repos:
         description: Detect secrets in staged files with built-in and LabOS custom rules.
         entry: .scan-gate/trufflehog-staged.sh
         language: system
+        require_serial: true
         stages: [pre-commit]
 
       - id: trufflehog-push-range

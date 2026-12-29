@@ -3,6 +3,9 @@ param()
 
 $ErrorActionPreference = "Stop"
 
+# The push scan stops clean pushes of several commits with an older one.
+$LabOsMinTrufflehog = [version]'3.99.9'
+
 function Test-LabOsScanGateSkip {
     return ($env:CI -eq 'true') `
         -or [bool]$env:JENKINS_URL `
@@ -22,18 +25,33 @@ function Add-LabOsPathDir {
     }
 }
 
+# Full path of the first py/python on PATH that really runs. Microsoft Store "App execution
+# alias" stubs are on PATH but fail when run, so every match is probed, not just the first.
+# Windows PowerShell 5.1 throws on native stderr under $ErrorActionPreference = "Stop",
+# so a throw counts as "does not run".
+function Get-LabOsWorkingPython {
+    $ErrorActionPreference = 'Continue'
+    foreach ($name in 'py', 'python') {
+        foreach ($command in @(Get-Command $name -All -CommandType Application -ErrorAction SilentlyContinue)) {
+            try {
+                & $command.Source -c "import sys" *> $null
+                if ($LASTEXITCODE -eq 0) { return $command.Source }
+            } catch {
+                continue
+            }
+        }
+    }
+    return $null
+}
+
 function Get-LabOsPythonScriptsDir {
+    $python = Get-LabOsWorkingPython
+    if (-not $python) { return $null }
     try {
-        if (Get-Command py -ErrorAction SilentlyContinue) {
-            return (& py -c "import sysconfig; print(sysconfig.get_path('scripts', 'nt_user'))")
-        }
-        if (Get-Command python -ErrorAction SilentlyContinue) {
-            return (& python -c "import sysconfig; print(sysconfig.get_path('scripts', 'nt_user'))")
-        }
+        return (& $python -c "import sysconfig; print(sysconfig.get_path('scripts', 'nt_user'))")
     } catch {
         return $null
     }
-    return $null
 }
 
 function Save-LabOsPathProfile {
@@ -85,8 +103,33 @@ function Install-LabOsTrufflehogWindows {
         Write-Host "Official bash installer did not put trufflehog on PATH; trying GitHub release..."
     }
 
+    Install-LabOsTrufflehogRelease -DestDir $DestDir
+}
+
+# Invoke-WebRequest has no limit for a slow or stalled transfer, so the update uses this.
+function Save-LabOsDownload {
+    param([string]$Url, [string]$Path, [int]$TimeoutSec)
+    $client = New-Object System.Net.WebClient
+    $client.Headers['User-Agent'] = 'LabOS-scan-gate'
+    try {
+        $download = $client.DownloadFileTaskAsync($Url, $Path)
+        if (-not $download.Wait($TimeoutSec * 1000)) {
+            $client.CancelAsync()
+            throw "The download took more than $TimeoutSec seconds."
+        }
+    } finally {
+        $client.Dispose()
+    }
+}
+
+# Downloads the latest release and puts trufflehog.exe into $DestDir. TimeoutSec limits the
+# whole archive download; 0 waits without limit.
+function Install-LabOsTrufflehogRelease {
+    param([string]$DestDir, [int]$TimeoutSec = 0)
+    # The progress bar makes downloads far slower in Windows PowerShell 5.1.
+    $ProgressPreference = 'SilentlyContinue'
     $headers = @{ 'User-Agent' = 'LabOS-scan-gate' }
-    $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/trufflesecurity/trufflehog/releases/latest' -Headers $headers
+    $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/trufflesecurity/trufflehog/releases/latest' -Headers $headers -TimeoutSec $TimeoutSec
     $asset = $rel.assets | Where-Object { $_.name -match 'windows_amd64\.(tar\.gz|zip)$' } | Select-Object -First 1
     if (-not $asset) {
         throw "No windows_amd64 asset in the latest trufflehog release."
@@ -95,11 +138,19 @@ function Install-LabOsTrufflehogWindows {
     New-Item -ItemType Directory -Path $tmp | Out-Null
     try {
         $archive = Join-Path $tmp $asset.name
-        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive -Headers $headers -UseBasicParsing
+        if ($TimeoutSec) {
+            Save-LabOsDownload $asset.browser_download_url $archive $TimeoutSec
+        } else {
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive -Headers $headers -UseBasicParsing
+        }
         if ($asset.name -like '*.zip') {
             Expand-Archive -Path $archive -DestinationPath $tmp -Force
         } else {
-            tar -xf $archive -C $tmp
+            # Started from Git Bash, "tar" is GNU tar, which reads "C:" as a host name.
+            $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+            if (-not (Test-Path $tar)) { $tar = 'tar' }
+            & $tar -xf $archive -C $tmp
+            if ($LASTEXITCODE -ne 0) { throw "Could not unpack $($asset.name)." }
         }
         $exe = Get-ChildItem -Path $tmp -Filter trufflehog.exe -Recurse | Select-Object -First 1
         if (-not $exe) {
@@ -108,6 +159,146 @@ function Install-LabOsTrufflehogWindows {
         Copy-Item $exe.FullName (Join-Path $DestDir "trufflehog.exe") -Force
     } finally {
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    }
+}
+
+# $null when it cannot be read, for example "dev". Older releases print it on stderr, which
+# throws under "Stop".
+function Get-LabOsTrufflehogVersion {
+    param([string]$Path)
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = (& $Path --version 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    } catch {
+        return $null
+    }
+    if ($output -match '(?m)^trufflehog v?(\d+\.\d+\.\d+)') { return [version]$Matches[1] }
+    return $null
+}
+
+# For the closing report. Same stderr rule as above.
+function Get-LabOsTrufflehogLine {
+    $ErrorActionPreference = 'Continue'
+    return "$(& trufflehog --version 2>&1 | Select-Object -First 1)"
+}
+
+# The copies a scan can run: those in the two user folders (the .sh and .ps1 push scans look
+# there first, in opposite order, so both count), and only without one, the one on PATH.
+function Get-LabOsTrufflehogCopies {
+    $copies = @($userBin, $localBin |
+        ForEach-Object { Join-Path $_ 'trufflehog.exe' } |
+        Where-Object { Test-Path $_ })
+    if ($copies.Count -gt 0) { return $copies }
+    Get-Command trufflehog -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1 -ExpandProperty Source
+}
+
+# Also keeps the version of the copy on PATH: --version can take seconds on Windows, so the
+# closing report must not have to run it again.
+function Get-LabOsOldTrufflehogs {
+    param([switch]$Quiet)
+    $found = (Get-Command trufflehog -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1).Source
+    $script:shownTrufflehog = $null
+    foreach ($path in @(Get-LabOsTrufflehogCopies)) {
+        $version = Get-LabOsTrufflehogVersion $path
+        if ($null -eq $version) {
+            if (-not $Quiet) {
+                Write-Host "LABOS scan-gate: cannot read the version of $path; leaving it as it is."
+            }
+        } else {
+            if ($path -eq $found) { $script:shownTrufflehog = "trufflehog $version" }
+            if ($version -lt $LabOsMinTrufflehog) { $path }
+        }
+    }
+}
+
+# Copy next to the target, then swap in one step, so the old program never disappears.
+function Copy-LabOsFileSafely {
+    param([string]$Source, [string]$Destination)
+    $new = "$Destination.new.$PID"
+    $backup = "$Destination.old.$PID"
+    try {
+        Copy-Item $Source $new -Force
+        if (Test-Path $Destination) {
+            (Get-Item $Destination -Force).IsReadOnly = $false
+            # Without a backup name, a failed Replace can delete the target.
+            [System.IO.File]::Replace($new, $Destination, $backup)
+        } else {
+            Move-Item $new $Destination
+        }
+    } finally {
+        if (-not (Test-Path $Destination) -and (Test-Path $backup)) { Move-Item $backup $Destination }
+        Remove-Item $new, $backup -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Downloads once into $Stage, then replaces each old copy. A copy outside the user folders
+# is not ours: it stays, and a newer one goes into the user bin folder.
+function Set-LabOsNewTrufflehog {
+    param([string]$Stage, [string[]]$OldPaths, [int]$TimeoutSec)
+    Install-LabOsTrufflehogRelease -DestDir $Stage -TimeoutSec $TimeoutSec
+    $new = Join-Path $Stage 'trufflehog.exe'
+    $version = Get-LabOsTrufflehogVersion $new
+    if ($null -eq $version -or $version -lt $LabOsMinTrufflehog) {
+        throw "The downloaded trufflehog is not $LabOsMinTrufflehog or newer."
+    }
+    $failure = $null
+    foreach ($path in $OldPaths) {
+        $dir = Split-Path $path
+        if ($dir -ne $localBin) { $dir = $userBin }
+        try {
+            Copy-LabOsFileSafely $new (Join-Path $dir 'trufflehog.exe')
+        } catch {
+            $failure = $_
+        }
+    }
+    if ($failure) { throw $failure }
+}
+
+# Never fails: commits still work with an old trufflehog. A failed update is not tried again
+# for a day, the same rule and stamp file as ensure-tools.sh.
+function Update-LabOsTrufflehog {
+    $stamp = Join-Path $env:USERPROFILE '.cache\labos-scan-gate\trufflehog-update-tried'
+    $again = '$env:LABOS_SCAN_GATE_UPDATE_NOW=1; .scan-gate/ensure-tools.ps1'
+    # 90 seconds is about 80 MB at 1 MB/s: enough for an office line.
+    $limit = 90
+    # A replaced program that was still running leaves a backup behind.
+    Remove-Item "$userBin\trufflehog.exe.old.*", "$localBin\trufflehog.exe.old.*" -Force -ErrorAction SilentlyContinue
+    # So does a new file that was held open. CreationTime, because a copy keeps the release's write time.
+    Get-Item "$userBin\trufflehog.exe.new.*", "$localBin\trufflehog.exe.new.*" -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.CreationTime -lt (Get-Date).AddDays(-1) } | Remove-Item -Force -ErrorAction SilentlyContinue
+    $old = @(Get-LabOsOldTrufflehogs)
+    if ($old.Count -eq 0) {
+        Remove-Item $stamp -Force -ErrorAction SilentlyContinue
+        return
+    }
+    if ($env:LABOS_SCAN_GATE_UPDATE_NOW -eq '1') {
+        $limit = 0
+    } elseif ((Test-Path $stamp) -and (Get-Item $stamp).LastWriteTime -gt (Get-Date).AddDays(-1)) {
+        Write-Host "LABOS scan-gate: trufflehog update failed less than a day ago, not retrying. Now: $again"
+        return
+    }
+    Write-Host "LABOS scan-gate: trufflehog is older than $LabOsMinTrufflehog, updating (up to 80 MB)..."
+    $stage = Join-Path ([System.IO.Path]::GetTempPath()) ("trufflehog-new-" + [guid]::NewGuid().ToString())
+    $reason = 'the old program is still found'
+    try {
+        New-Item -ItemType Directory -Path (Split-Path $stamp), $stage -Force | Out-Null
+        Set-Content $stamp (Get-Date -Format o)
+        Set-LabOsNewTrufflehog -Stage $stage -OldPaths $old -TimeoutSec $limit
+    } catch {
+        $reason = "$($_.Exception.GetBaseException().Message)"
+    } finally {
+        Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+    }
+    $old = @(Get-LabOsOldTrufflehogs -Quiet)
+    if (-not (Get-Command trufflehog -ErrorAction SilentlyContinue)) {
+        Write-Warning "LABOS scan-gate: the update left no trufflehog ($reason). Installing it again."
+    } elseif ($old.Count -eq 0) {
+        Remove-Item $stamp -Force -ErrorAction SilentlyContinue
+    } else {
+        Write-Warning ("LABOS scan-gate could not update trufflehog ($($old -join ', ')): $reason`n" +
+            "Commits still work, but a push of several commits may be stopped. Check the network and close running scans. To try again now, with no time limit: $again (or get it from https://github.com/trufflesecurity/trufflehog/releases)")
     }
 }
 
@@ -125,27 +316,30 @@ if ($pyScripts) { Add-LabOsPathDir $pyScripts }
 
 $havePreCommit = $null -ne (Get-Command pre-commit -ErrorAction SilentlyContinue)
 $haveTrufflehog = $null -ne (Get-Command trufflehog -ErrorAction SilentlyContinue)
+$shownTrufflehog = $null
+if ($haveTrufflehog) {
+    Update-LabOsTrufflehog
+    # Ask again: the install below must run if nothing is left.
+    $haveTrufflehog = $null -ne (Get-Command trufflehog -ErrorAction SilentlyContinue)
+}
 
 if ($havePreCommit -and $haveTrufflehog) {
     Save-LabOsPathProfile
     Write-Host "pre-commit: $(& pre-commit --version)"
-    Write-Host "trufflehog: $((& trufflehog --version 2>&1 | Select-Object -First 1))"
+    if (-not $shownTrufflehog) { $shownTrufflehog = Get-LabOsTrufflehogLine }
+    Write-Host "trufflehog: $shownTrufflehog"
     exit 0
 }
 
 if (-not $havePreCommit) {
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        & py -m pip install --user pre-commit
+    $python = Get-LabOsWorkingPython
+    if ($python) {
+        & $python -m pip install --user pre-commit
         if ($LASTEXITCODE -ne 0) {
-            & py -m pip install --user --break-system-packages pre-commit
-        }
-    } elseif (Get-Command python -ErrorAction SilentlyContinue) {
-        & python -m pip install --user pre-commit
-        if ($LASTEXITCODE -ne 0) {
-            & python -m pip install --user --break-system-packages pre-commit
+            & $python -m pip install --user --break-system-packages pre-commit
         }
     } else {
-        Write-Error "Python not found. Install manually: py -m pip install --user pre-commit"
+        Write-Error "No working Python found (Windows Store python aliases do not count). Turn them off (Settings > Apps > Advanced app settings > App execution aliases) or install Python, then run: py -m pip install --user pre-commit"
         exit 1
     }
 }
@@ -181,4 +375,4 @@ if ($missing) {
 
 Save-LabOsPathProfile
 Write-Host "pre-commit: $(& pre-commit --version)"
-Write-Host "trufflehog: $((& trufflehog --version 2>&1 | Select-Object -First 1))"
+Write-Host "trufflehog: $(Get-LabOsTrufflehogLine)"

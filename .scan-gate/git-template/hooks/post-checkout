@@ -1,4 +1,5 @@
-#!/usr/bin/env bash
+#!/bin/sh
+# Not "env bash": Git for Windows drops "bash", and env reads a hook path with "=" as an assignment.
 # LabOS scan-gate: optional hook install after clone / branch checkout (init.templateDir).
 # Must never fail git clone/checkout (always exit 0).
 #
@@ -32,7 +33,6 @@ labos_scan_gate_warn() {
     echo "   bash .scan-gate/repository-bootstrap.sh"
     echo " Then re-clone, or from this repo root:"
     echo "   .scan-gate/install-hooks.sh"
-    echo " Set LABOS_SCAN_GATE_SKIP=1 to suppress this hook."
     echo "================================================================"
   } >&2
 }

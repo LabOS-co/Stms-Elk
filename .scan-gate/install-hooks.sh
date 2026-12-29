@@ -57,6 +57,33 @@ if [ ! -f ".pre-commit-config.yaml" ] && [ -f ".pre-commit-config.windows.yaml" 
 fi
 
 pre-commit install --hook-type pre-commit --hook-type pre-push
+
+# After "pre-commit install", which moves a foreign pre-push hook over pre-push.legacy.
+# A foreign one (for example Git LFS) is moved aside, and the gate's file runs it first.
+hooks="$(git rev-parse --git-path hooks)"
+legacy="$hooks/pre-push.legacy"
+chained="$hooks/pre-push.labos-chained"
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
+foreign=0
+if exists "$legacy" && ! grep -q 'labos-scan-gate:pre-push-legacy' "$legacy" 2>/dev/null; then
+  foreign=1
+fi
+if [ "$foreign" -eq 1 ] && exists "$chained" && ! cmp -s "$legacy" "$chained"; then
+  echo "WARNING: $legacy and $chained hold two different hooks, so both are left as they are." >&2
+  echo "Until one is removed, $chained does not run and, on Windows, every push can be refused." >&2
+  echo "If the newer hook ($legacy) is the one you need, run from the repository root:" >&2
+  echo "  rm \"$chained\" && bash .scan-gate/install-hooks.sh" >&2
+else
+  # Ours is written beside first: if that fails, the old hook is still where it runs.
+  cp "$SCRIPT_DIR/pre-push-legacy.sh" "$legacy.new"
+  chmod +x "$legacy.new"
+  if [ "$foreign" -eq 1 ]; then
+    mv -f "$legacy" "$chained"
+    echo "The pre-push hook this clone already had is now $chained; it still runs on every push."
+  fi
+  mv -f "$legacy.new" "$legacy"
+fi
+
 pre-commit install-hooks
 
 echo "Scan gate installed for pre-commit and pre-push."
